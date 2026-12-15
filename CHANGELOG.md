@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- DocType naming: the Title Case check on field labels can be turned off for projects whose labels
+  are copied verbatim from another source. Set `doctype-label-case = false` under
+  `[tool.frappe-pre-commit]` in the repository's `pyproject.toml` (also honoured by
+  `frappe-pre-commit-baseline`), or pass `--no-label-case` to the hook. DocType names and fieldnames
+  are still checked. Off by default: labels are checked as before.
+- `tomli` is a dependency on Python < 3.11, to read `pyproject.toml`.
+
+### Fixed
+- Coding standards: the import-position check no longer reports imports that follow module-level
+  dunders such as `__all__` and `__version__` (PEP 8 places them before the imports), or that follow
+  an `if` / `try` block holding only imports (`if TYPE_CHECKING:`, version checks,
+  `try: import x` / `except ImportError: import y`). An import after any other module-level code is
+  still reported, including after a `try` / `except` block that assigns a fallback value.
+- Coding standards: the rest of unittest's camelCase API is exempt from the naming check, in any file:
+  `addCleanup`, `addClassCleanup`, `addAsyncCleanup`, `addModuleCleanup`, `doCleanups`,
+  `doClassCleanups`, `doModuleCleanups`, the `enter*Context` methods, other overridable `TestCase`
+  methods (`shortDescription`, `subTest`, `skipTest`, `countTestCases`, `defaultTestResult`,
+  `addTypeEqualityFunc`) and `TestResult` callbacks (`startTest`, `stopTest`, `addSuccess`,
+  `addFailure`, `addError`, ...).
+
 ## [1.0.6] - Unreleased
 
 ### Added

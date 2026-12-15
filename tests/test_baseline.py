@@ -11,6 +11,7 @@ import unittest
 
 from scripts import baseline as bl
 from scripts import check_coding_standards as cs
+from scripts import check_doctype_naming as dn
 from scripts import check_sql_security as sql
 
 
@@ -199,6 +200,21 @@ class TestCli(TempRepo):
 		self.run_cli("--check", "coding-standards", "create")
 		checks = {r["check"] for r in json.load(open(bl.DEFAULT_BASELINE))["files"]["a.py"]}
 		self.assertEqual(checks, {"coding-standards", "sql-security"})
+
+	@unittest.skipIf(dn._toml_parser() is None, "needs tomllib (Python 3.11+) or tomli")
+	def test_create_honours_the_label_case_setting(self):
+		doctype = {
+			"doctype": "DocType",
+			"name": "Event Feedback",
+			"fields": [{"fieldname": "enjoyed_most", "label": "what did you enjoy most?"}],
+		}
+		self.write("feedback.json", json.dumps(doctype))
+		self.run_cli("--check", "doctype-naming", "create")
+		rules = [r["rule"] for r in json.load(open(bl.DEFAULT_BASELINE))["files"]["feedback.json"]]
+		self.assertEqual(rules, ["field-label"])
+		self.write("pyproject.toml", "[tool.frappe-pre-commit]\ndoctype-label-case = false\n")
+		self.run_cli("--check", "doctype-naming", "create")
+		self.assertEqual(json.load(open(bl.DEFAULT_BASELINE))["files"], {})
 
 	def test_summary(self):
 		self.write("a.py", long_function("one"))

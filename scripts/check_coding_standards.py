@@ -43,8 +43,12 @@ MAX_FUNCTION_LINES = 50
 MAX_NESTING_LEVEL = 4
 MAX_LINE_LENGTH = 200
 
-# Names unittest calls by convention; they cannot be renamed to snake_case.
+# Names that unittest defines or calls in camelCase. Overriding one (or defining
+# a module-level fixture) requires this exact spelling, so they cannot be
+# renamed to snake_case. The list is fixed rather than read from the running
+# interpreter, so the result does not depend on the Python version.
 UNITTEST_HOOKS = {
+	# Fixtures: TestCase, IsolatedAsyncioTestCase and module level
 	"setUp",
 	"tearDown",
 	"setUpClass",
@@ -53,11 +57,45 @@ UNITTEST_HOOKS = {
 	"tearDownModule",
 	"asyncSetUp",
 	"asyncTearDown",
+	# Cleanups and context managers
+	"addCleanup",
+	"addClassCleanup",
+	"addAsyncCleanup",
+	"addModuleCleanup",
+	"doCleanups",
+	"doClassCleanups",
+	"doModuleCleanups",
+	"enterContext",
+	"enterClassContext",
+	"enterAsyncContext",
+	"enterModuleContext",
+	# Other overridable TestCase methods
+	"countTestCases",
+	"defaultTestResult",
+	"shortDescription",
+	"subTest",
+	"skipTest",
+	"addTypeEqualityFunc",
+	# TestResult callbacks, for custom result classes
+	"startTest",
+	"stopTest",
+	"startTestRun",
+	"stopTestRun",
+	"addError",
+	"addFailure",
+	"addSuccess",
+	"addSkip",
+	"addExpectedFailure",
+	"addUnexpectedSuccess",
+	"addSubTest",
+	"addDuration",
+	"wasSuccessful",
+	"printErrors",
 }
 
-NESTED_STATEMENTS = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try) + (
-	(ast.TryStar,) if hasattr(ast, "TryStar") else ()
-)
+TRY_STATEMENTS = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+NESTED_STATEMENTS = (ast.If, ast.For, ast.AsyncFor, ast.While) + TRY_STATEMENTS
 
 
 def handles(file_path: str) -> bool:
@@ -167,18 +205,63 @@ def naming_violations(file_path, tree, qualnames) -> List[Violation]:
 	return out
 
 
+def _is_string_expression(node: ast.AST) -> bool:
+	"""A bare string statement, such as the module docstring."""
+	return isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+
+
+def _is_dunder_name(node: ast.AST) -> bool:
+	return isinstance(node, ast.Name) and len(node.id) > 4 and node.id.startswith("__") and node.id.endswith("__")
+
+
+def _is_dunder_assignment(node: ast.AST) -> bool:
+	"""``__all__ = [...]``, ``__version__ = "1.0"`` and similar.
+
+	PEP 8 places module-level dunders after the module docstring and before
+	the imports, so they do not end the import section.
+	"""
+	if isinstance(node, ast.Assign):
+		return all(_is_dunder_name(target) for target in node.targets)
+	if isinstance(node, ast.AnnAssign):
+		return _is_dunder_name(node.target)
+	return False
+
+
+def _is_import_block(node: ast.AST) -> bool:
+	"""An import, or an ``if`` / ``try`` block that only contains imports.
+
+	Covers ``if TYPE_CHECKING:`` imports, version-dependent imports and
+	``try: import x`` / ``except ImportError: import y`` fallbacks. ``pass``
+	and bare strings are allowed inside the block; any other statement makes
+	it code.
+	"""
+	if isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)) or _is_string_expression(node):
+		return True
+	if isinstance(node, ast.If):
+		return all(_is_import_block(child) for child in node.body + node.orelse)
+	if isinstance(node, TRY_STATEMENTS):
+		bodies = node.body + node.orelse + node.finalbody
+		for handler in node.handlers:
+			bodies = bodies + handler.body
+		return all(_is_import_block(child) for child in bodies)
+	return False
+
+
 def import_position_violations(file_path, tree, content) -> List[Violation]:
 	"""Module-level imports that follow other module-level code.
 
 	Imports nested in functions or classes are a deliberate technique (breaking
-	an import cycle, deferring a heavy dependency) and are not checked. A
-	module docstring and other bare string expressions may precede imports.
+	an import cycle, deferring a heavy dependency) and are not checked. The
+	import section may start with the module docstring and other bare strings,
+	``from __future__`` imports and module-level dunders such as ``__all__``,
+	and may contain ``if`` / ``try`` blocks made only of imports. Imports inside
+	those blocks are not checked either.
 	"""
 	out = []
-	non_import_found = False
+	code_found = False
 	for node in tree.body:
 		if isinstance(node, (ast.Import, ast.ImportFrom)):
-			if non_import_found:
+			if code_found:
 				segment = ast.get_source_segment(content, node) or ""
 				out.append(
 					_violation(
@@ -190,9 +273,9 @@ def import_position_violations(file_path, tree, content) -> List[Violation]:
 					)
 				)
 			continue
-		if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+		if _is_dunder_assignment(node) or _is_import_block(node):
 			continue
-		non_import_found = True
+		code_found = True
 	return out
 
 

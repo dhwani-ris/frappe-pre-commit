@@ -293,8 +293,15 @@ frappe.db.set_value("User", user, "password", frappe.utils.password.encrypt(plai
 **Enforces:**
 - Function length (≤50 lines, counted from `def` to the last line of the body)
 - Naming conventions (snake_case for functions, PascalCase for classes; a leading `_` is allowed)
-- unittest's own names (`setUp`, `tearDown`, `setUpClass`, `tearDownClass`, `setUpModule`, `tearDownModule`, `asyncSetUp`, `asyncTearDown`) are exempt from the naming check
-- Import organization (module-level imports only; imports inside functions are allowed)
+- unittest's own camelCase names are exempt from the naming check: the fixtures (`setUp`, `tearDown`,
+  `setUpClass`, `tearDownClass`, `setUpModule`, `tearDownModule`, `asyncSetUp`, `asyncTearDown`), the
+  cleanup and context methods (`addCleanup`, `addClassCleanup`, `doCleanups`, `doClassCleanups`,
+  `enterContext`, ...), other overridable `TestCase` methods (`shortDescription`, `subTest`, ...) and
+  `TestResult` callbacks (`startTest`, `addSuccess`, ...)
+- Import organization: a module-level import must not follow module-level code. The import section may
+  start with the module docstring, `from __future__` imports and dunders such as `__all__` (as PEP 8
+  orders them), and may contain `if TYPE_CHECKING:`, version checks and `try`/`except ImportError`
+  blocks that hold only imports. Imports inside functions are allowed
 - Complexity limits (max nesting depth 4, measured on the code structure, so indentation inside strings and tabs versus spaces do not matter)
 - Line length (≤200 characters)
 
@@ -307,6 +314,29 @@ frappe.db.set_value("User", user, "password", frappe.utils.password.encrypt(plai
   lowercase minor words after the first word (`"Calls per Minute"`, `"Resolved to a Farmer"`) and any
   casing inside parentheses (`"Details (read-only)"`)
 - `frappe.ui.form.on("*", ...)`, the all-DocTypes handler, is not treated as a DocType name
+
+#### Labels copied verbatim from another source
+
+Some projects must keep field labels exactly as another source words them, for example questions
+copied from a questionnaire (`"what did you enjoy most about the event?"`). The Title Case label check
+can be turned off for the whole repository in `pyproject.toml` at the repository root:
+
+```toml
+[tool.frappe-pre-commit]
+doctype-label-case = false
+```
+
+or for one hook entry with an argument:
+
+```yaml
+      - id: frappe-doctype-naming
+        args: [--no-label-case]
+```
+
+DocType names and fieldnames are still checked. The default is unchanged: labels are checked unless one
+of these turns it off. The `pyproject.toml` setting also applies to `frappe-pre-commit-baseline`; the
+argument applies only to the hook it is given to. On Python < 3.11 the setting is read with `tomli`,
+which is installed with the package.
 
 ## 🏗️ Integration Examples
 
