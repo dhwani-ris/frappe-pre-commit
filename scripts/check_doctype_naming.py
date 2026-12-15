@@ -6,16 +6,24 @@ This script checks for proper DocType naming conventions and field naming.
 
 Existing violations can be accepted through a baseline file; see
 scripts/baseline.py and the README section "Adopting on an existing codebase".
+
+The Title Case check on field labels can be turned off for projects whose
+labels are copied verbatim from another source, either per hook with
+``--no-label-case`` or for the whole repository in ``pyproject.toml``::
+
+    [tool.frappe-pre-commit]
+    doctype-label-case = false
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 try:
 	from scripts.baseline import Violation
@@ -46,17 +54,89 @@ MINOR_WORDS = {
 	"a", "an", "the", "and", "or", "nor", "but", "as",
 }  # fmt: skip
 
+# Repository settings: the [tool.frappe-pre-commit] table of pyproject.toml in
+# the directory the hook runs from (pre-commit runs hooks from the repo root).
+CONFIG_FILE = "pyproject.toml"
+CONFIG_TABLE = "frappe-pre-commit"
+LABEL_CASE_KEY = "doctype-label-case"
+
+_settings_cache: Dict[Tuple[str, int, int], dict] = {}
+
 
 def handles(file_path: str) -> bool:
 	return file_path.endswith((".py", ".js", ".json"))
+
+
+def _toml_parser():
+	"""``tomllib`` (Python 3.11+) or ``tomli``; None when neither is installed."""
+	try:
+		import tomllib
+	except ImportError:
+		try:
+			import tomli as tomllib
+		except ImportError:
+			return None
+	return tomllib
+
+
+def _load_settings(path: str) -> dict:
+	parser = _toml_parser()
+	if parser is None:
+		with open(path, encoding="utf-8", errors="replace") as f:
+			if f"[tool.{CONFIG_TABLE}]" in f.read():
+				print(
+					f"⚠️  {path}: [tool.{CONFIG_TABLE}] ignored; install 'tomli' to read it on Python < 3.11.",
+					file=sys.stderr,
+				)
+		return {}
+	try:
+		with open(path, "rb") as f:
+			data = parser.load(f)
+	except (ValueError, OSError) as e:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
+		print(f"⚠️  {path}: could not be read ({e}); using default settings.", file=sys.stderr)
+		return {}
+	tool = data.get("tool")
+	table = tool.get(CONFIG_TABLE) if isinstance(tool, dict) else None
+	return table if isinstance(table, dict) else {}
+
+
+def read_settings(directory: str = ".") -> dict:
+	"""The ``[tool.frappe-pre-commit]`` table of ``pyproject.toml`` in ``directory``.
+
+	Returns ``{}`` when the file or the table is missing. The file is parsed
+	once per version (path, mtime and size), not once per checked file.
+	"""
+	path = os.path.join(directory, CONFIG_FILE)
+	try:
+		stat = os.stat(path)
+	except OSError:
+		return {}
+	cache_key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size)
+	if cache_key not in _settings_cache:
+		_settings_cache[cache_key] = _load_settings(path)
+	return _settings_cache[cache_key]
+
+
+def label_case_enabled(directory: str = ".") -> bool:
+	"""Whether field labels must be Title Case (the default)."""
+	value = read_settings(directory).get(LABEL_CASE_KEY, True)
+	if not isinstance(value, bool):
+		raise SystemExit(
+			f"{CONFIG_FILE}: [tool.{CONFIG_TABLE}] {LABEL_CASE_KEY} must be true or false, not {value!r}"
+		)
+	return value
 
 
 def _violation(file_path, rule, key, line, message) -> Violation:
 	return Violation(path=file_path, check=CHECK, rule=rule, key=key, line=line, message=message)
 
 
-def json_violations(file_path: str) -> List[Violation]:
-	"""DocType JSON: DocType name, fieldnames and field labels."""
+def json_violations(file_path: str, label_case: Optional[bool] = None) -> List[Violation]:
+	"""DocType JSON: DocType name, fieldnames and field labels.
+
+	``label_case`` turns the field-label check on or off; ``None`` reads the
+	repository setting (on unless pyproject.toml turns it off).
+	"""
 	try:
 		with open(file_path, encoding="utf-8") as f:
 			doctype_data = json.load(f)
@@ -66,6 +146,9 @@ def json_violations(file_path: str) -> List[Violation]:
 	# Check if it's a DocType JSON file
 	if not isinstance(doctype_data, dict) or doctype_data.get("doctype") != "DocType":
 		return []
+
+	if label_case is None:
+		label_case = label_case_enabled()
 
 	out = []
 	doctype_name = doctype_data.get("name", "")
@@ -81,30 +164,36 @@ def json_violations(file_path: str) -> List[Violation]:
 		)
 
 	for field in doctype_data.get("fields", []):
-		if not isinstance(field, dict):
-			continue
-		fieldname = field.get("fieldname", "")
-		label = field.get("label", "")
-		if fieldname and not _is_valid_field_name(fieldname):
-			out.append(
-				_violation(
-					file_path,
-					"field-name",
-					fieldname,
-					0,
-					f"Field '{fieldname}' should use snake_case naming",
-				)
+		if isinstance(field, dict):
+			out.extend(_field_violations(file_path, field, label_case))
+	return out
+
+
+def _field_violations(file_path: str, field: dict, label_case: bool) -> List[Violation]:
+	"""Fieldname and (when ``label_case``) label of one DocType field."""
+	out = []
+	fieldname = field.get("fieldname", "")
+	label = field.get("label", "")
+	if fieldname and not _is_valid_field_name(fieldname):
+		out.append(
+			_violation(
+				file_path,
+				"field-name",
+				fieldname,
+				0,
+				f"Field '{fieldname}' should use snake_case naming",
 			)
-		if label and not _is_valid_field_label(label):
-			out.append(
-				_violation(
-					file_path,
-					"field-label",
-					f"{fieldname}: {label}",
-					0,
-					f"Field label '{label}' should use Title Case",
-				)
+		)
+	if label_case and label and not _is_valid_field_label(label):
+		out.append(
+			_violation(
+				file_path,
+				"field-label",
+				f"{fieldname}: {label}",
+				0,
+				f"Field label '{label}' should use Title Case",
 			)
+		)
 	return out
 
 
@@ -152,10 +241,14 @@ def _reference_violations(file_path, patterns, comment_prefixes, allow_tab_prefi
 	return out
 
 
-def collect_violations(file_path: str) -> List[Violation]:
-	"""Every DocType-naming violation in one file."""
+def collect_violations(file_path: str, label_case: Optional[bool] = None) -> List[Violation]:
+	"""Every DocType-naming violation in one file.
+
+	``label_case=None`` reads the repository setting, so
+	``frappe-pre-commit-baseline`` honours it too.
+	"""
 	if file_path.endswith(".json"):
-		return json_violations(file_path)
+		return json_violations(file_path, label_case)
 	if file_path.endswith(".py"):
 		return _reference_violations(file_path, PY_PATTERNS, ("#",), allow_tab_prefix=True)
 	if file_path.endswith(".js"):
@@ -257,25 +350,40 @@ FOOTER = [
 	"   ✅ Method names: snake_case ('validate_customer_details')",
 ]
 
+LABEL_CASE_HINT = (
+	f"   ℹ️  Labels copied verbatim from another source? Set {LABEL_CASE_KEY} = false under "
+	f"[tool.{CONFIG_TABLE}] in {CONFIG_FILE}, or pass --no-label-case."
+)
+
 
 def main(argv: Optional[List[str]] = None) -> int:
 	"""Main function to process files"""
 	parser = argparse.ArgumentParser(prog="frappe-pre-commit-doctype-naming")
 	parser.add_argument("files", nargs="*")
+	parser.add_argument(
+		"--no-label-case",
+		action="store_true",
+		help=(
+			"Do not require Title Case field labels. Same as "
+			f"{LABEL_CASE_KEY} = false under [tool.{CONFIG_TABLE}] in {CONFIG_FILE}."
+		),
+	)
 	add_baseline_argument(parser)
 	args = parser.parse_args(argv)
 	if not args.files:
-		print("Usage: check_doctype_naming.py [--baseline PATH] <file1> [file2] ...")
+		print("Usage: check_doctype_naming.py [--baseline PATH] [--no-label-case] <file1> [file2] ...")
 		return 0
 
+	label_case = False if args.no_label_case else label_case_enabled()
 	violations: List[Violation] = []
 	for file_path in args.files:
 		if Path(file_path).exists() and handles(file_path):
-			violations.extend(collect_violations(file_path))
+			violations.extend(collect_violations(file_path, label_case))
 
 	baseline_path = resolve_baseline(args)
 	new, suppressed = apply_baseline(violations, baseline_path)
-	return report(new, suppressed, baseline_path, "❌ DocType naming convention violations found:", FOOTER)
+	footer = FOOTER + ([LABEL_CASE_HINT] if any(v.rule == "field-label" for v in new) else [])
+	return report(new, suppressed, baseline_path, "❌ DocType naming convention violations found:", footer)
 
 
 if __name__ == "__main__":

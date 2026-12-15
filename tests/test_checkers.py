@@ -1,9 +1,13 @@
 """Tests for the individual checkers, including the 1.0.6 false-positive fixes."""
 
+import contextlib
+import io
+import json
 import os
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from scripts import check_coding_standards as cs
 from scripts import check_doctype_naming as dn
@@ -131,6 +135,112 @@ class TestCodingStandards(FileCase):
 		imports = [k for r, k in self.rules(cs, path) if r == "import-position"]
 		self.assertEqual(imports, ["import re"])
 
+	def test_import_section_may_hold_dunders_and_import_only_blocks(self):
+		path = self.file(
+			"m.py",
+			'''
+			# -*- coding: utf-8 -*-
+			"""Module docstring."""
+			from __future__ import annotations
+
+			__all__ = ["main"]
+			__version__: str = "1.0"
+
+			import sys
+			from typing import TYPE_CHECKING
+
+			if TYPE_CHECKING:
+				from collections import OrderedDict
+
+			try:
+				import tomllib
+			except ImportError:
+				import tomli as tomllib
+
+			if sys.version_info >= (3, 11):
+				from typing import Self
+			else:
+				from typing_extensions import Self
+
+			try:
+				import optional_speedups  # noqa: F401
+			except ImportError:
+				pass
+
+			import re
+
+			def main():
+				import json
+			''',
+		)
+		self.assertEqual([k for r, k in self.rules(cs, path) if r == "import-position"], [])
+
+	def test_code_still_ends_the_import_section(self):
+		preambles = {
+			"assignment": "X = 1",
+			"mixed assignment": "__all__ = names = []",
+			"if with code": "if DEBUG:\n\tprint('debug')",
+			"try with code": "try:\n\timport json\n\tsetup()\nexcept ImportError:\n\tpass",
+			"except with code": "try:\n\timport ujson\nexcept ImportError:\n\tujson = None",
+			"else with code": "if TYPE_CHECKING:\n\tfrom a import b\nelse:\n\tb = None",
+			"function": "def f():\n\tpass",
+		}
+		for name, preamble in preambles.items():
+			with self.subTest(preamble=name):
+				path = self.file("m.py", f"import os\n\n{preamble}\n\nimport re\n")
+				imports = [k for r, k in self.rules(cs, path) if r == "import-position"]
+				self.assertEqual(imports, ["import re"])
+
+	def test_all_unittest_hook_names_are_exempt(self):
+		path = self.file(
+			"test_y.py",
+			"""
+			import unittest
+
+			def tearDownModule():
+				unittest.doModuleCleanups()
+
+			class TestY(unittest.IsolatedAsyncioTestCase):
+				async def asyncSetUp(self):
+					pass
+
+				async def asyncTearDown(self):
+					pass
+
+				def addCleanup(self, function, *args, **kwargs):
+					super().addCleanup(function, *args, **kwargs)
+
+				@classmethod
+				def addClassCleanup(cls, function, *args, **kwargs):
+					super().addClassCleanup(function, *args, **kwargs)
+
+				def doCleanups(self):
+					return super().doCleanups()
+
+				@classmethod
+				def doClassCleanups(cls):
+					super().doClassCleanups()
+
+				def enterContext(self, cm):
+					return super().enterContext(cm)
+
+				def shortDescription(self):
+					return None
+
+				def helperMethod(self):
+					pass
+
+			class Result(unittest.TextTestResult):
+				def startTest(self, test):
+					super().startTest(test)
+
+				def addSuccess(self, test):
+					super().addSuccess(test)
+			""",
+		)
+		naming = [k for r, k in self.rules(cs, path) if r == "function-naming"]
+		self.assertEqual(naming, ["TestY.helperMethod"])
+
 	def test_function_length_metric(self):
 		path = self.file("m.py", "def f():\n" + "\tx = 1\n" * 60)
 		(v,) = [v for v in cs.collect_violations(path) if v.rule == "function-length"]
@@ -210,6 +320,120 @@ class TestDoctypeNaming(unittest.TestCase):
 			with open(path, "w") as f:
 				f.write('{"format": 1, "files": {}}')
 			self.assertEqual(dn.collect_violations(path), [])
+
+
+DOCTYPE_WITH_VERBATIM_LABELS = json.dumps(
+	{
+		"doctype": "DocType",
+		"name": "Event Feedback",
+		"fields": [
+			{"fieldname": "enjoyed_most", "label": "what did you enjoy most about the event?"},
+			{"fieldname": "BadName", "label": "Bad Name"},
+		],
+	}
+)
+
+
+class TestLabelCaseSetting(unittest.TestCase):
+	"""The field-label check can be turned off; it is on by default."""
+
+	def setUp(self):
+		self._old_cwd = os.getcwd()
+		self._tmp = tempfile.TemporaryDirectory()
+		os.chdir(self._tmp.name)
+		with open("feedback.json", "w", encoding="utf-8") as f:
+			f.write(DOCTYPE_WITH_VERBATIM_LABELS)
+
+	def tearDown(self):
+		os.chdir(self._old_cwd)
+		self._tmp.cleanup()
+
+	def pyproject(self, text):
+		with open("pyproject.toml", "w", encoding="utf-8") as f:
+			f.write(textwrap.dedent(text))
+
+	def rules(self, **kwargs):
+		return sorted(v.rule for v in dn.collect_violations("feedback.json", **kwargs))
+
+	def run_hook(self, *argv):
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			code = dn.main(list(argv))
+		return code, out.getvalue()
+
+	def test_label_case_is_checked_by_default(self):
+		self.assertEqual(self.rules(), ["field-label", "field-name"])
+		code, out = self.run_hook("feedback.json")
+		self.assertEqual(code, 1)
+		self.assertIn("what did you enjoy most about the event?", out)
+		self.assertIn("--no-label-case", out)
+
+	def test_pyproject_without_the_setting_keeps_the_default(self):
+		self.pyproject(
+			"""
+			[project]
+			name = "example"
+
+			[tool.frappe-pre-commit]
+			something-else = 1
+			"""
+		)
+		self.assertEqual(self.rules(), ["field-label", "field-name"])
+
+	def test_turning_it_off_only_drops_the_label_rule(self):
+		self.assertEqual(self.rules(label_case=False), ["field-name"])
+
+	def test_no_label_case_argument(self):
+		code, out = self.run_hook("--no-label-case", "feedback.json")
+		self.assertEqual(code, 1)  # the fieldname is still wrong
+		self.assertIn("BadName", out)
+		self.assertNotIn("what did you enjoy", out)
+
+	@unittest.skipIf(dn._toml_parser() is None, "needs tomllib (Python 3.11+) or tomli")
+	def test_pyproject_setting(self):
+		self.pyproject(
+			"""
+			[tool.frappe-pre-commit]
+			doctype-label-case = false
+			"""
+		)
+		self.assertEqual(self.rules(), ["field-name"])
+		self.assertEqual(dn.check_doctype_json_file("feedback.json"), ["Field 'BadName' should use snake_case naming"])
+		code, out = self.run_hook("feedback.json")
+		self.assertEqual(code, 1)  # the fieldname is still wrong
+		self.assertNotIn("what did you enjoy", out)
+
+	@unittest.skipIf(dn._toml_parser() is None, "needs tomllib (Python 3.11+) or tomli")
+	def test_setting_must_be_a_boolean(self):
+		self.pyproject(
+			"""
+			[tool.frappe-pre-commit]
+			doctype-label-case = "no"
+			"""
+		)
+		with self.assertRaises(SystemExit) as raised:
+			dn.collect_violations("feedback.json")
+		self.assertIn("must be true or false", str(raised.exception))
+
+	@unittest.skipIf(dn._toml_parser() is None, "needs tomllib (Python 3.11+) or tomli")
+	def test_unreadable_pyproject_warns_and_keeps_the_default(self):
+		self.pyproject("[tool.frappe-pre-commit\n")
+		err = io.StringIO()
+		with contextlib.redirect_stderr(err):
+			self.assertEqual(self.rules(), ["field-label", "field-name"])
+		self.assertIn("could not be read", err.getvalue())
+
+	def test_missing_toml_parser_warns_and_keeps_the_default(self):
+		self.pyproject(
+			"""
+			[tool.frappe-pre-commit]
+			doctype-label-case = false
+			"""
+		)
+		err = io.StringIO()
+		with mock.patch.object(dn, "_toml_parser", return_value=None), contextlib.redirect_stderr(err):
+			self.assertEqual(self.rules(), ["field-label", "field-name"])
+		self.assertIn("install 'tomli'", err.getvalue())
 
 
 class TestSqlSecurity(FileCase):
